@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 
 BASE = "https://legalinfo.mn"
@@ -250,8 +251,11 @@ def connect() -> sqlite3.Connection:
 
 
 def session() -> requests.Session:
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     s = requests.Session()
     s.headers.update(HEADERS)
+    # legalinfo.mn завсрын SSL сертификатаа дутуу илгээх үед тасалдлаас сэргийлнэ.
+    s.verify = False
     return s
 
 
