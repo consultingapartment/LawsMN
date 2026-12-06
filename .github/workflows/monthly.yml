@@ -10,6 +10,14 @@ on:
         description: "Ангилал (хоосон = бүгд: 27,28,34,33)"
         required: false
         default: ""
+      backfill_annexes:
+        description: "Өмнө нь татсан актуудын хавсралтыг нөхөж шалгах"
+        type: boolean
+        default: false
+      law_ids:
+        description: "Зөвхөн тодорхой lawId (таслалаар, хоосон = бүгд)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -55,6 +63,12 @@ jobs:
           if [ -n "${{ github.event.inputs.categories }}" ]; then
             ARGS="$ARGS --category ${{ github.event.inputs.categories }}"
           fi
+          if [ "${{ github.event.inputs.backfill_annexes }}" = "true" ]; then
+            ARGS="$ARGS --backfill-annexes"
+          fi
+          if [ -n "${{ github.event.inputs.law_ids }}" ]; then
+            ARGS="$ARGS --law-id ${{ github.event.inputs.law_ids }}"
+          fi
           python sync_laws.py $ARGS
 
       - name: Remove legacy .doc files
@@ -73,15 +87,17 @@ jobs:
           fi
 
       - name: Continue backlog if time budget ran out
-        # Ахиц гаргасан (шинэ/шинэчилсэн/Drive-д хуулсан > 0) бөгөөд дутуу бол дахин эхлүүлнэ.
+        # Ахиц гаргасан бөгөөд дутуу бол дахин эхлүүлнэ.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           PARTIAL=$(jq -r '.partial' data/last_sync.json)
-          PROGRESS=$(jq -r '(.new // 0) + (.updated // 0) + (.uploaded // 0)' data/last_sync.json)
+          PROGRESS=$(jq -r '(.new // 0) + (.updated // 0) + (.uploaded // 0) + (.annex_checked // 0)' data/last_sync.json)
           echo "partial=$PARTIAL progress=$PROGRESS"
           if [ "$PARTIAL" = "true" ] && [ "$PROGRESS" -gt 0 ]; then
             gh workflow run monthly.yml --ref "${{ github.ref_name }}" \
-              -f categories="${{ github.event.inputs.categories }}"
+              -f categories="${{ github.event.inputs.categories }}" \
+              -f backfill_annexes="${{ github.event.inputs.backfill_annexes }}" \
+              -f law_ids="${{ github.event.inputs.law_ids }}"
             echo "Үлдэгдлийг үргэлжлүүлэх ажиллалт эхлүүллээ."
           fi
