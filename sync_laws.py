@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Монгол Улсын хүчин төгөлдөр хууль, тогтоол, тушаалыг legalinfo.mn-ээс татаж SQLite-д бүртгэнэ.
+"""Монгол Улсын хүчин төгөлдөр хууль, тогтоол, тушаалыг хавсралтын хамт legalinfo.mn-ээс татаж SQLite-д бүртгэнэ.
 
 Ангилал (CATEGORIES): хууль (27), УИХ-ын тогтоол (28), Засгийн газрын тогтоол (33), Сайдын тушаал (34).
 
 Сар бүр (эсвэл гараар) дахин ажиллуулахад:
-- өмнө байгаагүй шинэ хуулийг татна
-- «Нэмэлт өөрчлөлт» табын жагсаалт өөрчлөгдсөн хуулийг дахин татна
-- нэр, батлагдсан/хүчин төгөлдөр огноо, эмхэтгэл өөрчлөгдсөн хуулийг дахин татна
-- жагсаалтаас алга болсон хуулийг inactive гэж тэмдэглэнэ (файлыг устгахгүй)
+- өмнө байгаагүй шинэ акт болон түүний хавсралтыг татна
+- «Нэмэлт өөрчлөлт» эсвэл «Хавсралт» табын жагсаалт өөрчлөгдсөн актыг дахин татна
+- нэр, батлагдсан/хүчин төгөлдөр огноо, эмхэтгэл өөрчлөгдсөн актыг дахин татна
+- жагсаалтаас алга болсон актыг inactive гэж тэмдэглэнэ (файлыг устгахгүй)
 - --rclone-root өгсөн бол локал репозиторт биш, Google Drive-ийн 4 дэд хавтас руу шууд хуулна
 
 Жишээ:
   python sync_laws.py
-  python sync_laws.py --limit 5
-  python sync_laws.py --metadata-only
-  python sync_laws.py --category 27,28
+  python sync_laws.py --category 28 --law-id 16759902569421 --force
+  python sync_laws.py --category 28 --backfill-annexes --rclone-root gdrive:LawsMN
   python sync_laws.py --time-budget 300 --rclone-root gdrive:LawsMN
 """
 
@@ -58,6 +57,7 @@ UPLOAD_BATCH_SIZE = 50
 # Идэвхтэй жагсаалт өмнөхөөсөө энэ хувиас их буурвал сайтын доголдол гэж үзэж inactive тэмдэглэхгүй.
 MISSING_GUARD_RATIO = 0.9
 NO_AMENDMENTS_FP = hashlib.sha256(b"").hexdigest()
+NO_ANNEXES_FP = hashlib.sha256(b"").hexdigest()
 
 
 @dataclass(frozen=True)
@@ -65,7 +65,7 @@ class Category:
     code: str
     name: str
     folder: str
-    # Нэмэлт өөрчлөлтийн табыг хэдэн сард нэг удаа шалгах вэ (1 = сар бүр).
+    # Нэмэлт өөрчлөлт болон хавсралтын табыг хэдэн сард нэг удаа шалгах вэ (1 = сар бүр).
     # Олон мянган баримттай ангиллыг ээлжилж шалгаснаар сайтын ачааллыг бууруулна.
     amend_rotation: int
 
@@ -218,7 +218,10 @@ def connect() -> sqlite3.Connection:
             amendment_fp TEXT,
             amendment_count INTEGER,
             latest_amendment_date TEXT,
-            category TEXT
+            category TEXT,
+            annex_dvid TEXT,
+            annex_fp TEXT,
+            annex_count INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS sync_events (
@@ -240,6 +243,9 @@ def connect() -> sqlite3.Connection:
         ("amendment_count", "INTEGER"),
         ("latest_amendment_date", "TEXT"),
         ("category", "TEXT"),
+        ("annex_dvid", "TEXT"),
+        ("annex_fp", "TEXT"),
+        ("annex_count", "INTEGER"),
     ):
         if column not in existing:
             conn.execute(f"ALTER TABLE laws ADD COLUMN {column} {typedef}")
@@ -318,9 +324,9 @@ def fetch_list_page(s: requests.Session, cate: str, page: int) -> str:
     return payload.get("Html") or ""
 
 
-def parse_list_html(html: str, cate: str = DEFAULT_CATEGORY) -> list[dict[str, str]]:
+def parse_list_html(html: str, cate: str = DEFAULT_CATEGORY) -> list[dict[str, Any]]:
     soup = BeautifulSoup(html, "html.parser")
-    laws: list[dict[str, str]] = []
+    laws: list[dict[str, Any]] = []
     for row in soup.select("div.legal-list-component"):
         anchor = row.select_one("a.act-name")
         if not anchor or not anchor.get("href"):
@@ -356,8 +362,8 @@ def parse_list_html(html: str, cate: str = DEFAULT_CATEGORY) -> list[dict[str, s
     return laws
 
 
-def fetch_all_active(s: requests.Session, cate: str = DEFAULT_CATEGORY) -> list[dict[str, str]]:
-    collected: list[dict[str, str]] = []
+def fetch_all_active(s: requests.Session, cate: str = DEFAULT_CATEGORY) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
     seen: set[str] = set()
     empty = 0
     finished = False
@@ -414,12 +420,29 @@ def replace_same_law(directory: Path, law_id: str, keep: Path) -> None:
             old.unlink(missing_ok=True)
 
 
-def write_txt_to_dir(directory: Path, law: dict[str, str], text: str) -> Path:
+def write_txt_to_dir(directory: Path, law: dict[str, Any], text: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     text_path = directory / f"{safe_stem(law['law_id'], law['title'])}.txt"
     replace_same_law(directory, law["law_id"], text_path)
     text_path.write_text(text, encoding="utf-8")
     return text_path
+
+
+def _replace_tables_with_text(soup: BeautifulSoup) -> None:
+    """Хүснэгт агуулсан хэсгүүдийг мөр бүрээр нь ' | ' тусгаарлагчтай болгож текст цэвэрлэхэд бэлдэнэ."""
+    for table in reversed(soup.find_all("table")):
+        row_lines: list[str] = []
+        for tr in table.find_all("tr"):
+            if tr.find_parent("table") is not table:
+                continue
+            cells = [
+                normalize_ws(cell.get_text(" ", strip=True))
+                for cell in tr.find_all(["th", "td"], recursive=False)
+            ]
+            if any(cells):
+                row_lines.append(" | ".join(cells))
+        replacement = "\n" + "\n".join(row_lines) + "\n" if row_lines else ""
+        table.replace_with(replacement)
 
 
 def html_to_law_text(html: str, title: str) -> str:
@@ -431,15 +454,26 @@ def html_to_law_text(html: str, title: str) -> str:
         sup.replace_with(sup.get_text().translate(supers))
     for br in soup.find_all("br"):
         br.replace_with("\n")
+
     blocks = [b for b in soup.select("div.w-100") if b.find_parent("div", class_="w-100") is None]
     lines: list[str] = []
     if blocks:
         for block in blocks:
-            line = normalize_ws(block.get_text("", strip=True))
-            line = re.sub(r"([⁰¹²³⁴⁵⁶⁷⁸⁹])(?=[А-Яа-яӨөҮүЁё])", r"\1 ", line)
-            if line:
-                lines.append(line)
+            has_table = block.find("table") is not None
+            if has_table:
+                _replace_tables_with_text(block)
+                for raw in block.get_text("\n").splitlines():
+                    line = normalize_ws(raw)
+                    line = re.sub(r"([⁰¹²³⁴⁵⁶⁷⁸⁹])(?=[А-Яа-яӨөҮүЁё])", r"\1 ", line)
+                    if line:
+                        lines.append(line)
+            else:
+                line = normalize_ws(block.get_text("", strip=True))
+                line = re.sub(r"([⁰¹²³⁴⁵⁶⁷⁸⁹])(?=[А-Яа-яӨөҮүЁё])", r"\1 ", line)
+                if line:
+                    lines.append(line)
     else:
+        _replace_tables_with_text(soup)
         for raw in soup.get_text("\n").splitlines():
             line = normalize_ws(raw)
             if not line:
@@ -457,14 +491,14 @@ def html_to_law_text(html: str, title: str) -> str:
     return body + "\n"
 
 
-def download_text(s: requests.Session, law: dict[str, str]) -> tuple[str, str, int]:
-    # Сайт текстийг Word HTML экспортоор өгдөг. Текстийг цэвэрлэж .txt болгоно.
+def download_word_html(s: requests.Session, file_id: str, referer: str, min_html_len: int = 1500) -> str:
+    """/mn/wordExport-оос үндсэн акт эсвэл хавсралтын Word HTML экспортыг татна."""
     resp = request_with_retry(
         s,
         "POST",
         WORD_URL,
         data={
-            "fileid": law["law_id"],
+            "fileid": file_id,
             "orientation": "portrait",
             "size": "a4",
             "top": "1cm",
@@ -477,32 +511,82 @@ def download_text(s: requests.Session, law: dict[str, str]) -> tuple[str, str, i
         },
         headers={
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "Referer": law["detail_url"],
+            "Referer": referer,
         },
         timeout=90,
     )
     html = resp.content.decode("utf-8", "replace")
-    if len(html) < 1500 or not re.search(r"[А-Яа-яӨөҮүЁё]", html):
-        raise RuntimeError(f"Хуулийн текст хоосон байна: lawId={law['law_id']} ({len(html)} bytes)")
-    text = html_to_law_text(html, law["title"])
+    if len(html) < min_html_len or not re.search(r"[А-Яа-яӨөҮүЁё]", html):
+        raise RuntimeError(f"Текст хоосон байна: fileid={file_id} ({len(html)} bytes)")
+    return html
+
+
+def download_text_with_annexes(
+    s: requests.Session,
+    law: dict[str, Any],
+    annexes: list[dict[str, str]],
+) -> tuple[str, str, int, list[tuple[str, str]]]:
+    """Үндсэн акт болон бүх хүчинтэй хавсралтын текстийг нэгтгэж буцаана."""
+    main_html = download_word_html(s, law["law_id"], law["detail_url"], min_html_len=1500)
+    main_text = html_to_law_text(main_html, law["title"])
     # Тогтоол, тушаал богино байж болох тул доод хязгаарыг гарчгаас арай урт гэж тавина.
-    if not re.search(r"[А-Яа-яӨөҮүЁё]", text) or len(text) < len(law["title"]) + 60:
+    if not re.search(r"[А-Яа-яӨөҮүЁё]", main_text) or len(main_text) < len(law["title"]) + 60:
         raise RuntimeError(f"Текст хэт богино: lawId={law['law_id']}")
-    raw = text.encode("utf-8")
-    return text, hashlib.sha256(raw).hexdigest(), len(raw)
+
+    parts: list[str] = [main_text.rstrip()]
+    annex_warnings: list[tuple[str, str]] = []
+
+    for idx, annex in enumerate(annexes, 1):
+        annex_id = annex["annex_id"]
+        annex_title = annex["title"]
+        annex_date = annex["enacted_date"]
+        header_meta = f" (Батлагдсан огноо: {annex_date})" if annex_date else ""
+        header = (
+            "\n\n"
+            + "=" * 80
+            + f"\nХАВСРАЛТ {idx}: {annex_title}{header_meta}\n"
+            + "=" * 80
+            + "\n\n"
+        )
+        time.sleep(CHECK_DELAY)
+        try:
+            annex_html = download_word_html(s, annex_id, law["detail_url"], min_html_len=300)
+            annex_text = html_to_law_text(annex_html, annex_title).strip()
+            if not re.search(r"[А-Яа-яӨөҮүЁё]", annex_text):
+                raise RuntimeError(f"Хавсралтын текст хоосон байна: annexId={annex_id}")
+            parts.append(header + annex_text)
+        except Exception as exc:  # noqa: BLE001
+            msg = f"annexId={annex_id}: {exc}"
+            annex_warnings.append((annex_id, msg))
+            print(f"    хавсралт татагдсангүй ({annex_id}): {exc}", flush=True)
+            parts.append(header + f"[Хавсралтын текст wordExport-оос уншигдсангүй: annexId={annex_id}]")
+
+    full_text = "".join(parts) + "\n"
+    raw = full_text.encode("utf-8")
+    return full_text, hashlib.sha256(raw).hexdigest(), len(raw), annex_warnings
 
 
-def fetch_dvid(s: requests.Session, law_id: str) -> str:
-    """Нэмэлт өөрчлөлтийн табын dvid. Таб байхгүй (нэмэлт өөрчлөлт ороогүй) бол "" буцаана."""
+def _extract_tab_unid(soup: BeautifulSoup, html: str, tab_num: str) -> str:
+    pane = soup.find(id=f"active-tab-{tab_num}")
+    if pane and pane.get("data-unid"):
+        return str(pane.get("data-unid")).strip()
+    match = re.search(
+        rf"showActiveTab\(\s*['\"]{re.escape(tab_num)}['\"]\s*,\s*this\s*,\s*['\"](\d+)['\"]",
+        html,
+    )
+    return match.group(1) if match else ""
+
+
+def fetch_tab_dvids(s: requests.Session, law_id: str) -> tuple[str, str]:
+    """Хуудаснаас «Нэмэлт өөрчлөлт» (#active-tab-2) ба «Хавсралт» (#active-tab-3) табуудын dvid-ийг авна."""
     resp = request_with_retry(s, "GET", f"{DETAIL_URL}?lawId={law_id}", timeout=60)
-    match = re.search(rf'data-unid="(\d+)"[^>]*data-lawid="{re.escape(law_id)}"', resp.text)
-    if not match:
-        match = re.search(r'data-unid="(\d+)"', resp.text)
-    if not match:
-        if law_id not in resp.text:
-            raise RuntimeError(f"Хуулийн хуудас буруу ирлээ: {law_id}")
-        return ""
-    return match.group(1)
+    html = resp.text
+    if law_id not in html:
+        raise RuntimeError(f"Хуулийн хуудас буруу ирлээ: {law_id}")
+    soup = BeautifulSoup(html, "html.parser")
+    amend_dvid = _extract_tab_unid(soup, html, "2")
+    annex_dvid = _extract_tab_unid(soup, html, "3")
+    return amend_dvid, annex_dvid
 
 
 def amendment_fingerprint(s: requests.Session, law_id: str, dvid: str) -> tuple[str, int, str]:
@@ -528,7 +612,7 @@ def amendment_fingerprint(s: requests.Session, law_id: str, dvid: str) -> tuple[
         amend_id = block.get("data-id") or ""
         if not amend_id or amend_id == law_id:
             continue
-        anchor = block.select_one("a")
+        anchor = block.select_one("h6 a") or block.select_one("a")
         title = normalize_ws(anchor.get_text(" ", strip=True) if anchor else "")
         enacted = ""
         for span in block.select("span"):
@@ -545,6 +629,71 @@ def amendment_fingerprint(s: requests.Session, law_id: str, dvid: str) -> tuple[
     return digest, len(rows), latest
 
 
+def fetch_annexes(s: requests.Session, law_id: str, annex_dvid: str) -> tuple[list[dict[str, str]], str, int]:
+    """«Хавсралт» (#active-tab-3) табаас хүчинтэй хавсралтуудын жагсаалт болон хэшийг авна."""
+    if not annex_dvid:
+        return [], NO_ANNEXES_FP, 0
+    resp = request_with_retry(
+        s,
+        "POST",
+        CONNECTED_URL,
+        data={"dvid": annex_dvid, "type": "3", "lawId": law_id, "annexId": ""},
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Referer": f"{DETAIL_URL}?lawId={law_id}",
+        },
+        timeout=40,
+    )
+    html = resp.json().get("Html") or ""
+    soup = BeautifulSoup(html, "html.parser")
+    annexes: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    fp_rows: list[str] = []
+    raw_blocks = soup.select("div[data-id]")
+
+    for block in raw_blocks:
+        annex_id = (block.get("data-id") or "").strip()
+        if not annex_id or annex_id == law_id or annex_id in seen_ids:
+            continue
+        seen_ids.add(annex_id)
+
+        title_anchor = block.select_one("h6 a") or block.select_one("a[onclick*='getViewLaw']")
+        title = normalize_ws(title_anchor.get_text(" ", strip=True) if title_anchor else "")
+
+        enacted = ""
+        status = ""
+        for span in block.select("span"):
+            text = normalize_ws(span.get_text())
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+                enacted = text
+            elif "хүчинтэй" in text.lower() or "хүчингүй" in text.lower():
+                status = text
+
+        if "хүчингүй" in status.lower() or is_repeal(title):
+            continue
+
+        annexes.append(
+            {
+                "annex_id": annex_id,
+                "title": title or f"Хавсралт {annex_id}",
+                "enacted_date": enacted,
+                "status": status,
+            }
+        )
+        fp_rows.append(f"{annex_id}|{enacted}|{title}|{status}")
+
+    total_reported = len(raw_blocks)
+    footer = soup.select_one("div.shine-huuli-footer")
+    if footer:
+        total_match = re.search(r"Нийт\s+(\d+)", footer.get_text(" ", strip=True))
+        if total_match:
+            total_reported = int(total_match.group(1))
+
+    fp_rows_sorted = sorted(set(fp_rows))
+    digest = hashlib.sha256("\n".join(fp_rows_sorted).encode("utf-8")).hexdigest() if fp_rows_sorted else NO_ANNEXES_FP
+    return annexes, digest, total_reported
+
+
 def log_event(conn: sqlite3.Connection, ran_at: str, action: str, law_id: str | None, detail: str) -> None:
     conn.execute(
         "INSERT INTO sync_events (ran_at, law_id, action, detail) VALUES (?, ?, ?, ?)",
@@ -552,7 +701,7 @@ def log_event(conn: sqlite3.Connection, ran_at: str, action: str, law_id: str | 
     )
 
 
-def metadata_changed(row: sqlite3.Row, law: dict[str, str]) -> bool:
+def metadata_changed(row: sqlite3.Row, law: dict[str, Any]) -> bool:
     return (
         row["title"] != law["title"]
         or (row["enacted_date"] or "") != law["enacted_date"]
@@ -563,7 +712,7 @@ def metadata_changed(row: sqlite3.Row, law: dict[str, str]) -> bool:
 
 def upsert_fetched(
     conn: sqlite3.Connection,
-    law: dict[str, str],
+    law: dict[str, Any],
     rel_path: str,
     digest: str,
     size: int,
@@ -576,8 +725,9 @@ def upsert_fetched(
             law_id, title, detail_url, word_url, enacted_date, enforcement_date, journal,
             word_path, content_sha256, byte_size, status,
             first_seen_at, last_seen_at, last_changed_at, last_fetched_at,
-            dvid, amendment_fp, amendment_count, latest_amendment_date, category
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            dvid, amendment_fp, amendment_count, latest_amendment_date, category,
+            annex_dvid, annex_fp, annex_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(law_id) DO UPDATE SET
             title=excluded.title,
             detail_url=excluded.detail_url,
@@ -592,11 +742,14 @@ def upsert_fetched(
             last_seen_at=excluded.last_seen_at,
             last_changed_at=excluded.last_changed_at,
             last_fetched_at=excluded.last_fetched_at,
-            dvid=excluded.dvid,
-            amendment_fp=excluded.amendment_fp,
-            amendment_count=excluded.amendment_count,
-            latest_amendment_date=excluded.latest_amendment_date,
-            category=excluded.category
+            dvid=COALESCE(excluded.dvid, laws.dvid),
+            amendment_fp=COALESCE(excluded.amendment_fp, laws.amendment_fp),
+            amendment_count=COALESCE(excluded.amendment_count, laws.amendment_count),
+            latest_amendment_date=COALESCE(excluded.latest_amendment_date, laws.latest_amendment_date),
+            category=excluded.category,
+            annex_dvid=COALESCE(excluded.annex_dvid, laws.annex_dvid),
+            annex_fp=COALESCE(excluded.annex_fp, laws.annex_fp),
+            annex_count=COALESCE(excluded.annex_count, laws.annex_count)
         """,
         (
             law["law_id"],
@@ -618,13 +771,16 @@ def upsert_fetched(
             law.get("amendment_count"),
             law.get("latest_amendment_date"),
             law.get("category") or DEFAULT_CATEGORY,
+            law.get("annex_dvid"),
+            law.get("annex_fp"),
+            law.get("annex_count"),
         ),
     )
 
 
 def touch_seen(
     conn: sqlite3.Connection,
-    law: dict[str, str],
+    law: dict[str, Any],
     now: str,
     word_path: str | None = None,
 ) -> None:
@@ -638,7 +794,10 @@ def touch_seen(
             amendment_fp=COALESCE(?, amendment_fp),
             amendment_count=COALESCE(?, amendment_count),
             latest_amendment_date=COALESCE(?, latest_amendment_date),
-            category=COALESCE(?, category)
+            category=COALESCE(?, category),
+            annex_dvid=COALESCE(?, annex_dvid),
+            annex_fp=COALESCE(?, annex_fp),
+            annex_count=COALESCE(?, annex_count)
         WHERE law_id=?
         """,
         (
@@ -655,6 +814,9 @@ def touch_seen(
             law.get("amendment_count"),
             law.get("latest_amendment_date"),
             law.get("category"),
+            law.get("annex_dvid"),
+            law.get("annex_fp"),
+            law.get("annex_count"),
             law["law_id"],
         ),
     )
@@ -713,11 +875,27 @@ def new_stats() -> dict[str, int]:
         "new": 0,
         "updated": 0,
         "uploaded": 0,
+        "annex_checked": 0,
+        "annex_downloaded": 0,
+        "annex_failed": 0,
         "unchanged": 0,
         "missing": 0,
         "failed": 0,
         "check_failed": 0,
         "skipped_check": 0,
+    }
+
+
+def _row_to_law_dict(row: sqlite3.Row, fallback_cate: str) -> dict[str, Any]:
+    return {
+        "law_id": row["law_id"],
+        "title": row["title"],
+        "detail_url": row["detail_url"] or f"{DETAIL_URL}?lawId={row['law_id']}",
+        "word_url": row["word_url"] or f"{WORD_URL}?fileid={row['law_id']}",
+        "enacted_date": row["enacted_date"] or "",
+        "enforcement_date": row["enforcement_date"] or "",
+        "journal": row["journal"] or "",
+        "category": row["category"] or fallback_cate,
     }
 
 
@@ -729,6 +907,8 @@ def sync(
     time_budget_min: float = 0,
     rclone_root: str = "",
     keep_local: bool = False,
+    backfill_annexes: bool = False,
+    law_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     deadline = started + time_budget_min * 60 if time_budget_min > 0 else None
@@ -738,6 +918,7 @@ def sync(
     conn = connect()
     http = session()
     codes = categories or list(CATEGORIES)
+    target_ids = set(law_ids or [])
     seen_global: set[str] = set()
     per_category: dict[str, dict[str, Any]] = {}
     totals = new_stats()
@@ -745,6 +926,8 @@ def sync(
 
     if rclone is not None:
         print(f"Google Drive горим идэвхтэй: {rclone.root}/<folder> руу шууд синк хийнэ.", flush=True)
+    if backfill_annexes:
+        print("Хавсралт нөхөж шалгах горим (backfill_annexes) идэвхтэй.", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="laws_stage_") as tmp_dir:
         stage_root = Path(tmp_dir)
@@ -794,14 +977,32 @@ def sync(
                     flush=True,
                 )
 
-            remote = fetch_all_active(http, code)
-            # Нэг баримт хоёр ангилалд давхар гарвал эхнийхийг нь үлдээнэ.
-            dupes = [item for item in remote if item["law_id"] in seen_global]
-            for item in dupes:
-                log_event(conn, now, "duplicate", item["law_id"], f"{code}: {item['title'][:200]}")
-            remote = [item for item in remote if item["law_id"] not in seen_global]
-            remote_ids = {item["law_id"] for item in remote}
-            seen_global |= remote_ids
+            if target_ids:
+                # Тодорхой law_id өгсөн бол эхлээд SQLite-аас хайж, байхгүй бол сайтаас татна.
+                remote = []
+                missing_target_ids: set[str] = set()
+                for tid in sorted(target_ids):
+                    db_row = conn.execute(
+                        "SELECT * FROM laws WHERE law_id=? AND category=?", (tid, code)
+                    ).fetchone()
+                    if db_row is not None:
+                        remote.append(_row_to_law_dict(db_row, code))
+                    else:
+                        missing_target_ids.add(tid)
+                if missing_target_ids:
+                    fetched_all = fetch_all_active(http, code)
+                    remote.extend(item for item in fetched_all if item["law_id"] in missing_target_ids)
+                remote_ids = {item["law_id"] for item in remote}
+            else:
+                remote = fetch_all_active(http, code)
+                # Нэг баримт хоёр ангилалд давхар гарвал эхнийхийг нь үлдээнэ.
+                dupes = [item for item in remote if item["law_id"] in seen_global]
+                for item in dupes:
+                    log_event(conn, now, "duplicate", item["law_id"], f"{code}: {item['title'][:200]}")
+                remote = [item for item in remote if item["law_id"] not in seen_global]
+                remote_ids = {item["law_id"] for item in remote}
+                seen_global |= remote_ids
+
             if limit > 0:
                 remote = remote[:limit]
                 print(f"Туршилт: зөвхөн эхний {limit}", flush=True)
@@ -832,40 +1033,71 @@ def sync(
 
                 meta_dirty = row is not None and metadata_changed(row, law)
                 amend_changed = False
+                annex_changed = False
                 checked_fp = False
+                annexes_list: list[dict[str, str]] | None = None
+                needs_annex_backfill = backfill_annexes and (row is None or row["annex_fp"] is None)
+
                 if meta_dirty:
                     print(f"{tag} нэр/огноо өөрчлөгдсөн: {law['title'][:70]}", flush=True)
 
                 want_check = has_file and not force and not metadata_only and not meta_dirty
-                if want_check and not due_for_amendment_check(category, law["law_id"], now_dt):
+                if want_check and not needs_annex_backfill and not due_for_amendment_check(category, law["law_id"], now_dt):
                     want_check = False
                     stats["skipped_check"] += 1
 
                 if want_check:
                     try:
-                        dvid = (row["dvid"] if row else None) or fetch_dvid(http, law["law_id"])
-                        fp, count, latest = amendment_fingerprint(http, law["law_id"], dvid)
-                        law["dvid"] = dvid
+                        # annex_fp хараахан бүртгэгдээгүй бол хуудаснаас tab-2 ба tab-3-ийн dvid-ийг шинээр ялгаж уншина.
+                        if row is None or row["annex_fp"] is None:
+                            amend_dvid, annex_dvid = fetch_tab_dvids(http, law["law_id"])
+                        else:
+                            amend_dvid = row["dvid"] or ""
+                            annex_dvid = row["annex_dvid"] or ""
+
+                        fp, count, latest = amendment_fingerprint(http, law["law_id"], amend_dvid)
+                        law["dvid"] = amend_dvid
                         law["amendment_fp"] = fp
                         law["amendment_count"] = count
                         law["latest_amendment_date"] = latest
                         checked_fp = True
+
                         stored = (row["latest_amendment_date"] if row else "") or ""
                         stored_fp = row["amendment_fp"] if row else None
                         if stored_fp:
                             amend_changed = latest > stored or stored_fp != fp
                         elif row is not None and count > 0:
-                            # Өмнө нь тэмдэг хадгалаагүй баримтад одоо нэмэлт өөрчлөлт харагдаж байна.
                             amend_changed = True
                         if amend_changed:
                             print(f"{tag} нэмэлт өөрчлөлт: {stored or '—'} → {latest or '—'}", flush=True)
+
+                        annexes_list, annex_fp, total_annexes = fetch_annexes(http, law["law_id"], annex_dvid)
+                        law["annex_dvid"] = annex_dvid
+                        law["annex_fp"] = annex_fp
+                        law["annex_count"] = len(annexes_list)
+                        if row is None or row["annex_fp"] is None:
+                            stats["annex_checked"] += 1
+                        if total_annexes > len(annexes_list):
+                            msg = f"Хавсралт нийт {total_annexes}, эхний хуудаснаас {len(annexes_list)} авлаа"
+                            print(f"{tag} анхааруулга: {msg}", flush=True)
+                            log_event(conn, now, "annex_paginated", law["law_id"], msg)
+
+                        stored_annex_fp = row["annex_fp"] if row else None
+                        if stored_annex_fp:
+                            annex_changed = stored_annex_fp != annex_fp
+                        elif len(annexes_list) > 0:
+                            # Өмнө нь хавсралтгүй татсан актад хавсралт олдлоо — хавсралттай нь дахин татна.
+                            annex_changed = True
+                        if annex_changed:
+                            print(f"{tag} хавсралт өөрчлөгдсөн/нэмэгдсэн: {len(annexes_list)} хавсралт", flush=True)
+
                         time.sleep(CHECK_DELAY)
                     except Exception as exc:  # noqa: BLE001
                         stats["check_failed"] += 1
                         log_event(conn, now, "check_failed", law["law_id"], str(exc)[:500])
-                        print(f"{tag} нэмэлт өөрчлөлтийн огноо уншигдсангүй, алгаслаа: {exc}", flush=True)
+                        print(f"{tag} табын мэдээлэл уншигдсангүй, алгаслаа: {exc}", flush=True)
 
-                should_download = force or amend_changed or meta_dirty or not has_file
+                should_download = force or amend_changed or annex_changed or meta_dirty or not has_file
 
                 if not should_download:
                     touch_seen(conn, law, now)
@@ -878,16 +1110,36 @@ def sync(
 
                 print(f"{tag} татаж байна: {law['title'][:70]}", flush=True)
                 try:
-                    if not law.get("dvid"):
+                    if annexes_list is None:
                         try:
-                            law["dvid"] = fetch_dvid(http, law["law_id"])
-                            fp, count, latest = amendment_fingerprint(http, law["law_id"], law["dvid"])
+                            amend_dvid, annex_dvid = fetch_tab_dvids(http, law["law_id"])
+                            fp, count, latest = amendment_fingerprint(http, law["law_id"], amend_dvid)
+                            law["dvid"] = amend_dvid
                             law["amendment_fp"] = fp
                             law["amendment_count"] = count
                             law["latest_amendment_date"] = latest
+
+                            annexes_list, annex_fp, total_annexes = fetch_annexes(http, law["law_id"], annex_dvid)
+                            law["annex_dvid"] = annex_dvid
+                            law["annex_fp"] = annex_fp
+                            law["annex_count"] = len(annexes_list)
+                            if total_annexes > len(annexes_list):
+                                msg = f"Хавсралт нийт {total_annexes}, эхний хуудаснаас {len(annexes_list)} авлаа"
+                                print(f"    анхааруулга: {msg}", flush=True)
+                                log_event(conn, now, "annex_paginated", law["law_id"], msg)
                         except Exception as exc:  # noqa: BLE001
-                            print(f"    нэмэлтийн жагсаалт аваагүй: {exc}", flush=True)
-                    text, digest, size = download_text(http, law)
+                            annexes_list = []
+                            print(f"    нэмэлт/хавсралтын жагсаалт аваагүй: {exc}", flush=True)
+
+                    if annexes_list:
+                        print(f"    хавсралт: {len(annexes_list)} ш", flush=True)
+
+                    text, digest, size, annex_warnings = download_text_with_annexes(http, law, annexes_list)
+                    stats["annex_downloaded"] += max(0, len(annexes_list) - len(annex_warnings))
+                    for annex_id, warn_msg in annex_warnings:
+                        stats["annex_failed"] += 1
+                        log_event(conn, now, "annex_failed", law["law_id"], warn_msg[:500])
+
                     if rclone is not None:
                         written = write_txt_to_dir(stage_cat_dir, law, text)
                         if keep_local:
@@ -934,7 +1186,13 @@ def sync(
                         final_action,
                         law["law_id"],
                         json.dumps(
-                            {"category": code, "title": law["title"], "sha256": digest, "bytes": size},
+                            {
+                                "category": code,
+                                "title": law["title"],
+                                "sha256": digest,
+                                "bytes": size,
+                                "annex_count": law.get("annex_count", 0),
+                            },
                             ensure_ascii=False,
                         ),
                     )
@@ -949,7 +1207,7 @@ def sync(
             flush_batch()
 
             guard = False
-            if limit == 0 and remote_ids and not partial:
+            if limit == 0 and not target_ids and remote_ids and not partial:
                 guard = mark_missing(conn, category, remote_ids, now, stats)
             per_category[code].update(stats)
             per_category[code]["remote"] = len(remote_ids)
@@ -962,6 +1220,7 @@ def sync(
         "ran_at": now,
         "partial": partial,
         "rclone_root": rclone.root if rclone else "",
+        "backfill_annexes": backfill_annexes,
         "minutes": round((time.monotonic() - started) / 60, 1),
         **totals,
         "categories": per_category,
@@ -976,18 +1235,28 @@ def sync(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="legalinfo.mn хуулийн санг шинэчлэх")
-    parser.add_argument("--limit", type=int, default=0, help="Зөвхөн N хууль (туршилт)")
+    parser = argparse.ArgumentParser(description="legalinfo.mn хуулийн санг хавсралтын хамт шинэчлэх")
+    parser.add_argument("--limit", type=int, default=0, help="Зөвхөн N акт (туршилт)")
     parser.add_argument(
         "--metadata-only",
         action="store_true",
-        help="Нэмэлт өөрчлөлтийн табыг алгасаж, зөвхөн шинэ хууль болон нэр/огноо өөрчлөгдсөнийг татана.",
+        help="Нэмэлт өөрчлөлт болон хавсралтын табыг алгасаж, зөвхөн шинэ болон нэр/огноо өөрчлөгдсөнийг татана.",
     )
     parser.add_argument("--force", action="store_true", help="Бүх идэвхтэй баримтыг дахин татах")
+    parser.add_argument(
+        "--backfill-annexes",
+        action="store_true",
+        help="Өмнө нь хавсралт шалгаагүй (annex_fp хоосон) актуудыг ээлж харгалзахгүй шалгаж, хавсралттайг нь нөхөж татах.",
+    )
     parser.add_argument(
         "--category",
         default="",
         help=f"Таслалаар тусгаарласан ангиллын код (анхдагч: бүгд — {','.join(CATEGORIES)})",
+    )
+    parser.add_argument(
+        "--law-id",
+        default="",
+        help="Зөвхөн тодорхой lawId-уудыг шалгах/татах (таслалаар тусгаарлана).",
     )
     parser.add_argument(
         "--time-budget",
@@ -1011,6 +1280,7 @@ def main() -> None:
         unknown = [c for c in codes if c not in CATEGORIES]
         if unknown:
             parser.error(f"Тодорхойгүй ангилал: {', '.join(unknown)}")
+    ids = [i.strip() for i in args.law_id.split(",") if i.strip()] or None
     sync(
         limit=args.limit,
         metadata_only=args.metadata_only,
@@ -1019,6 +1289,8 @@ def main() -> None:
         time_budget_min=args.time_budget,
         rclone_root=args.rclone_root,
         keep_local=args.keep_local,
+        backfill_annexes=args.backfill_annexes,
+        law_ids=ids,
     )
 
 
